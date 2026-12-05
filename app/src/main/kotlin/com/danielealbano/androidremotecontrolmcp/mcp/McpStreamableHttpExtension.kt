@@ -1,5 +1,6 @@
 package com.danielealbano.androidremotecontrolmcp.mcp
 
+import android.os.SystemClock
 import android.util.Log
 import io.ktor.http.ContentType
 import io.ktor.http.HttpHeaders
@@ -16,8 +17,10 @@ import io.ktor.server.routing.route
 import io.ktor.server.routing.routing
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.StreamableHttpServerTransport
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -36,11 +39,12 @@ private const val SESSION_IDLE_TIMEOUT_MS = 7L * 24 * 60 * 60 * 1000 // 7 days
  *
  * @property maxSessions The most initialized sessions kept at once. When a new session initializes and the
  *   limit is reached, the least recently active session with no request in flight is closed to make room for it.
- * @property clock The source of session activity times, in milliseconds.
+ * @property clock The source of session activity times, in milliseconds. Defaults to the time since boot, which
+ *   wall-clock changes do not move.
  */
 class McpSessionLimits(
     val maxSessions: Int = MAX_SESSIONS,
-    val clock: () -> Long = System::currentTimeMillis,
+    val clock: () -> Long = SystemClock::elapsedRealtime,
 ) {
     init {
         require(maxSessions > 0) { "maxSessions must be positive, got: $maxSessions" }
@@ -54,10 +58,12 @@ class McpSessionLimits(
  * The session count is the size of this table, so a request that never initializes a session takes no slot.
  * Admission is serialized, so concurrent initializations never evict more sessions than needed. A session with a
  * request in flight (its own `initialize` included) is never evicted or expired: claiming a request slot and
- * retiring a session are a single atomic step on the session, so a request either runs on a live session or gets
- * "Session not found". When every session has a request in flight, a new session is admitted over the limit, and
- * later admissions evict idle sessions until the table is back to the limit. Removing a session that is already
- * gone does nothing, so an explicit DELETE, idle expiry and eviction can race on the same session safely.
+ * retiring a session are a single atomic step on the session, so eviction and idle expiry never close a session
+ * under a running request, and a request that comes after gets "Session not found". An explicit DELETE closes the
+ * session even with requests in flight. When every session has a request in flight, a new session is admitted
+ * over the limit, and later admissions evict idle sessions until the table is back to the limit. Removing a session
+ * that is already gone does nothing, so an explicit DELETE, idle expiry and eviction can race on the same session
+ * safely.
  */
 private class McpSessionTable(
     private val limits: McpSessionLimits,
@@ -201,7 +207,7 @@ fun Application.mcpStreamableHttp(
             delay(SESSION_CLEANUP_INTERVAL_MS)
             for ((sessionId, transport) in sessionTable.removeIdle(SESSION_IDLE_TIMEOUT_MS)) {
                 Log.i(TAG, "Closing idle session: $sessionId")
-                transport.close()
+                closeTransport(sessionId, transport)
             }
         }
     }
@@ -237,7 +243,7 @@ fun Application.mcpStreamableHttp(
                                     "Session limit reached (${sessionLimits.maxSessions}), " +
                                         "evicting least recently active session: $evictedSessionId",
                                 )
-                                cleanupScope.launch { evictedTransport.close() }
+                                cleanupScope.launch { closeTransport(evictedSessionId, evictedTransport) }
                             }
                             Log.d(TAG, "Session initialized: $initializedSessionId")
                         }
@@ -247,15 +253,7 @@ fun Application.mcpStreamableHttp(
                             Log.d(TAG, "Session closed: $closedSessionId")
                         }
 
-                        val server = block()
-                        server.onClose {
-                            transport.sessionId?.let { sessionTable.remove(it) }
-                            Log.d(
-                                TAG,
-                                "Server connection closed for sessionId: ${transport.sessionId}",
-                            )
-                        }
-                        server.createSession(transport)
+                        block().createSession(transport)
                     } catch (
                         @Suppress("TooGenericExceptionCaught") e: Exception,
                     ) {
@@ -276,8 +274,14 @@ fun Application.mcpStreamableHttp(
                         transport.handlePostRequest(null, call)
                     }
                 } finally {
-                    // Ends the request started by acquire(), or the initialize registered by admit()
-                    (sessionId?.takeIf { it.isNotEmpty() } ?: transport.sessionId)?.let { sessionTable.release(it) }
+                    // Ends the request started by acquire(), or the initialize registered by admit(). A new
+                    // transport that did not initialize a session is closed, so its SDK session does not linger.
+                    val requestSessionId = sessionId?.takeIf { it.isNotEmpty() } ?: transport.sessionId
+                    if (requestSessionId != null) {
+                        sessionTable.release(requestSessionId)
+                    } else {
+                        withContext(NonCancellable) { closeTransport(null, transport) }
+                    }
                 }
             }
 
@@ -297,6 +301,20 @@ fun Application.mcpStreamableHttp(
                 transport.handleDeleteRequest(call)
             }
         }
+    }
+}
+
+/**
+ * Closes [transport], logging a failure instead of throwing it, so that the cleanup loop keeps running and a
+ * background close cannot crash the app.
+ */
+private suspend fun closeTransport(
+    sessionId: String?,
+    transport: StreamableHttpServerTransport,
+) {
+    runCatching { transport.close() }.onFailure { error ->
+        if (error is CancellationException) throw error
+        Log.e(TAG, "Failed to close session transport: $sessionId", error)
     }
 }
 
