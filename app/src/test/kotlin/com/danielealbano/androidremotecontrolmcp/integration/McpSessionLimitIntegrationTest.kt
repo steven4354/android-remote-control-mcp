@@ -91,6 +91,14 @@ class McpSessionLimitIntegrationTest {
 
     private fun fakeClockLimits(maxSessions: Int) = McpSessionLimits(maxSessions = maxSessions, clock = clock::get)
 
+    /** Default limit and idle timeout, fake clock, and a short cleanup interval so expiry shows up quickly. */
+    private fun idleExpiryLimits() = McpSessionLimits(clock = clock::get, cleanupIntervalMs = CLEANUP_INTERVAL_MS)
+
+    /** Lets several cleanup passes run, in real time. */
+    private suspend fun letCleanupRun() {
+        withContext(Dispatchers.Default) { delay(CLEANUP_INTERVAL_MS * CLEANUP_PASSES) }
+    }
+
     /** Sends `initialize` without a session id and returns the new session id. */
     private suspend fun ApplicationTestBuilder.initialize(): String {
         val response =
@@ -325,6 +333,66 @@ class McpSessionLimitIntegrationTest {
             }
         }
 
+    @Test
+    fun `session idle for exactly 30 minutes is kept and is closed once idle for longer`() =
+        runTest {
+            withSessionLimitApp(idleExpiryLimits()) {
+                val session = initialize()
+
+                clock.set(IDLE_TIMEOUT_MS)
+                letCleanupRun()
+                assertEquals(1, sdkServer.sessions.size)
+
+                clock.set(IDLE_TIMEOUT_MS + 1)
+                awaitServerSessionCount(0)
+                assertEquals(HttpStatusCode.NotFound, ping(session))
+            }
+        }
+
+    @Test
+    fun `recently used session survives idle expiry of the others`() =
+        runTest {
+            withSessionLimitApp(idleExpiryLimits()) {
+                val idle = initialize()
+                val used = initialize()
+                clock.set(IDLE_TIMEOUT_MS / 2)
+                assertEquals(HttpStatusCode.OK, ping(used))
+
+                clock.set(IDLE_TIMEOUT_MS + 1)
+
+                awaitServerSessionCount(1)
+                assertEquals(HttpStatusCode.NotFound, ping(idle))
+                assertEquals(HttpStatusCode.OK, ping(used))
+            }
+        }
+
+    @Test
+    fun `session with a request in flight is not expired`() =
+        runTest {
+            withSessionLimitApp(idleExpiryLimits()) {
+                val busy = initialize()
+                val inFlight =
+                    async(Dispatchers.Default) {
+                        postRequest(
+                            busy,
+                            """{"jsonrpc":"2.0","id":3,"method":"tools/call",""" +
+                                """"params":{"name":"$BLOCKING_TOOL","arguments":{}}}""",
+                        )
+                    }
+                withContext(Dispatchers.Default) { withTimeout(AWAIT_TIMEOUT_MS) { toolEntered.await() } }
+
+                clock.set(IDLE_TIMEOUT_MS * 2)
+                letCleanupRun()
+                assertEquals(1, sdkServer.sessions.size)
+
+                toolRelease.complete(Unit)
+                val inFlightStatus =
+                    withContext(Dispatchers.Default) { withTimeout(AWAIT_TIMEOUT_MS) { inFlight.await() } }
+                assertEquals(HttpStatusCode.OK, inFlightStatus)
+                assertEquals(HttpStatusCode.OK, ping(busy))
+            }
+        }
+
     companion object {
         private const val BLOCKING_TOOL = "blocking_tool"
         private const val CANCELLING_TOOL = "cancelling_tool"
@@ -332,5 +400,8 @@ class McpSessionLimitIntegrationTest {
         private const val REJECTED_REQUESTS = 5
         private const val AWAIT_TIMEOUT_MS = 5_000L
         private const val POLL_INTERVAL_MS = 10L
+        private const val CLEANUP_INTERVAL_MS = 20L
+        private const val CLEANUP_PASSES = 10
+        private const val IDLE_TIMEOUT_MS = 30L * 60 * 1000
     }
 }
