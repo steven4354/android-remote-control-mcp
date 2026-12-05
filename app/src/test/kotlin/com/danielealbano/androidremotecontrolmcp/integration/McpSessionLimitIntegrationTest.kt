@@ -16,6 +16,7 @@ import io.ktor.server.testing.ApplicationTestBuilder
 import io.ktor.server.testing.testApplication
 import io.modelcontextprotocol.kotlin.sdk.server.Server
 import io.modelcontextprotocol.kotlin.sdk.server.ServerOptions
+import io.modelcontextprotocol.kotlin.sdk.server.ServerSession
 import io.modelcontextprotocol.kotlin.sdk.types.CallToolResult
 import io.modelcontextprotocol.kotlin.sdk.types.Implementation
 import io.modelcontextprotocol.kotlin.sdk.types.LATEST_PROTOCOL_VERSION
@@ -25,8 +26,11 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.job
 import kotlinx.coroutines.test.runTest
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -35,6 +39,7 @@ import org.junit.jupiter.api.Assertions.assertEquals
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
+import java.lang.ref.WeakReference
 import java.util.concurrent.atomic.AtomicLong
 
 @DisplayName("MCP session limit integration tests")
@@ -59,6 +64,10 @@ class McpSessionLimitIntegrationTest {
             toolEntered.complete(Unit)
             toolRelease.await()
             CallToolResult(content = listOf(TextContent("released")))
+        }
+        sdkServer.addTool(name = CANCELLING_TOOL, description = "Cancels the request it runs in") {
+            currentCoroutineContext().job.cancel()
+            awaitCancellation()
         }
     }
 
@@ -116,6 +125,9 @@ class McpSessionLimitIntegrationTest {
         contentType(ContentType.Application.Json)
         sessionId?.let { header(MCP_SESSION_ID_HEADER, it) }
     }
+
+    /** Returns a weak reference to the only session of the SDK server, holding no strong reference to it. */
+    private fun onlySdkSessionRef(): WeakReference<ServerSession> = WeakReference(sdkServer.sessions.values.single())
 
     /** Waits in real time (evicted transports close asynchronously) until the SDK server holds [count] sessions. */
     private suspend fun awaitServerSessionCount(count: Int) {
@@ -197,10 +209,12 @@ class McpSessionLimitIntegrationTest {
         }
 
     @Test
-    fun `requests that never initialize a session take no slot`() =
+    fun `requests that never initialize a session take no slot and leave no SDK session`() =
         runTest {
             withSessionLimitApp(fakeClockLimits(maxSessions = 2)) {
                 repeat(REJECTED_REQUESTS) { assertEquals(HttpStatusCode.BadRequest, ping(sessionId = null)) }
+                val notAcceptable = client.post("/mcp") { contentType(ContentType.Application.Json) }
+                assertEquals(HttpStatusCode.NotAcceptable, notAcceptable.status)
                 val first = initialize()
                 clock.set(10)
 
@@ -208,11 +222,54 @@ class McpSessionLimitIntegrationTest {
 
                 assertEquals(HttpStatusCode.OK, ping(first))
                 assertEquals(HttpStatusCode.OK, ping(second))
+                assertEquals(2, sdkServer.sessions.size)
             }
         }
 
     @Test
-    fun `concurrent initializes beyond the limit all succeed and the next one restores the limit`() =
+    fun `a deleted session is not retained in memory`() =
+        runTest {
+            withSessionLimitApp(fakeClockLimits(maxSessions = 2)) {
+                val sessionId = initialize()
+                val sessionRef = onlySdkSessionRef()
+                val deleteResponse = client.delete("/mcp") { header(MCP_SESSION_ID_HEADER, sessionId) }
+                assertEquals(HttpStatusCode.OK, deleteResponse.status)
+                awaitServerSessionCount(0)
+
+                withContext(Dispatchers.Default) {
+                    withTimeout(AWAIT_TIMEOUT_MS) {
+                        while (sessionRef.get() != null) {
+                            System.gc()
+                            delay(POLL_INTERVAL_MS)
+                        }
+                    }
+                }
+            }
+        }
+
+    @Test
+    fun `a request that ends by cancellation frees its session for eviction`() =
+        runTest {
+            withSessionLimitApp(fakeClockLimits(maxSessions = 1)) {
+                val cancelled = initialize()
+                runCatching {
+                    postRequest(
+                        cancelled,
+                        """{"jsonrpc":"2.0","id":3,"method":"tools/call",""" +
+                            """"params":{"name":"$CANCELLING_TOOL","arguments":{}}}""",
+                    )
+                }
+                clock.set(10)
+
+                val replacement = initialize()
+
+                assertEquals(HttpStatusCode.NotFound, ping(cancelled))
+                assertEquals(HttpStatusCode.OK, ping(replacement))
+            }
+        }
+
+    @Test
+    fun `concurrent initializes beyond the limit all succeed and one more initialize leaves exactly the limit`() =
         runTest {
             val maxSessions = 3
             val tickingClock = AtomicLong(0)
@@ -270,6 +327,7 @@ class McpSessionLimitIntegrationTest {
 
     companion object {
         private const val BLOCKING_TOOL = "blocking_tool"
+        private const val CANCELLING_TOOL = "cancelling_tool"
         private const val CONCURRENT_INITIALIZES = 20
         private const val REJECTED_REQUESTS = 5
         private const val AWAIT_TIMEOUT_MS = 5_000L
