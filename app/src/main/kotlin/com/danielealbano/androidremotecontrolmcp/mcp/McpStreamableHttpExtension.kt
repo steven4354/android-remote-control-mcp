@@ -32,7 +32,7 @@ import java.util.concurrent.atomic.AtomicInteger
 private const val TAG = "MCP:StreamableHttp"
 private const val MAX_SESSIONS = 100
 private const val SESSION_CLEANUP_INTERVAL_MS = 60_000L
-private const val SESSION_IDLE_TIMEOUT_MS = 7L * 24 * 60 * 60 * 1000 // 7 days
+private const val SESSION_IDLE_TIMEOUT_MS = 30L * 60 * 1000 // 30 minutes
 
 /**
  * Session limits of [mcpStreamableHttp].
@@ -41,13 +41,16 @@ private const val SESSION_IDLE_TIMEOUT_MS = 7L * 24 * 60 * 60 * 1000 // 7 days
  *   limit is reached, the least recently active session with no request in flight is closed to make room for it.
  * @property clock The source of session activity times, in milliseconds. Defaults to the time since boot, which
  *   wall-clock changes do not move.
+ * @property cleanupIntervalMs How often idle sessions are looked for and closed.
  */
 class McpSessionLimits(
     val maxSessions: Int = MAX_SESSIONS,
     val clock: () -> Long = SystemClock::elapsedRealtime,
+    val cleanupIntervalMs: Long = SESSION_CLEANUP_INTERVAL_MS,
 ) {
     init {
         require(maxSessions > 0) { "maxSessions must be positive, got: $maxSessions" }
+        require(cleanupIntervalMs > 0) { "cleanupIntervalMs must be positive, got: $cleanupIntervalMs" }
     }
 }
 
@@ -204,7 +207,7 @@ fun Application.mcpStreamableHttp(
     // Background coroutine to clean up idle sessions
     cleanupScope.launch {
         while (true) {
-            delay(SESSION_CLEANUP_INTERVAL_MS)
+            delay(sessionLimits.cleanupIntervalMs)
             for ((sessionId, transport) in sessionTable.removeIdle(SESSION_IDLE_TIMEOUT_MS)) {
                 Log.i(TAG, "Closing idle session: $sessionId")
                 closeTransport(sessionId, transport)
